@@ -12,7 +12,6 @@ foreign func arc4random_buf(buffer: CPointer<UInt8>, size: UIntNative): Unit
 foreign func getentropy(buffer: CPointer<UInt8>, size: UIntNative): Int32
 
 @When[os == "Windows"]
-@CallingConv[STDCALL]
 foreign func SystemFunction036(buffer: CPointer<UInt8>, size: UInt32): Bool
 
 /**
