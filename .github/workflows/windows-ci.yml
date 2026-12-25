@@ -1,0 +1,168 @@
+name: JinguiSSL Windows CI
+
+on:
+  push:
+    branches:
+      - fix/win64-stdcall-20261224
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-build-test:
+    name: windows-x64 build and test
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      HAPCLI_BOOTSTRAP_REF: 3dd69816af109d5da2378ee54cedb1311fa12842
+      CANGJIE_MIRROR_TAG: "1.2.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Static public-surface audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/jinguissl_ci_audit.sh public .
+          python3 scripts/jinguissl_capability_gate.py --check --root .
+
+      - name: Check out reviewed HapCLI bootstrap bridge
+        uses: actions/checkout@v4
+        with:
+          repository: HapPub/Hap
+          ref: ${{ env.HAPCLI_BOOTSTRAP_REF }}
+          path: .ci/hap
+          persist-credentials: false
+
+      - name: Prepare Windows Bash paths and evidence directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp_root="${RUNNER_TEMP}"
+          if command -v cygpath >/dev/null 2>&1; then
+            temp_root="$(cygpath -u "${RUNNER_TEMP}")"
+            echo "CI_EVIDENCE_WIN=$(cygpath -w "${temp_root}/windows-evidence")" >> "${GITHUB_ENV}"
+          else
+            echo "CI_EVIDENCE_WIN=${temp_root}/windows-evidence" >> "${GITHUB_ENV}"
+          fi
+          mkdir -p "${temp_root}/windows-evidence"
+          echo "CI_TMP=${temp_root}" >> "${GITHUB_ENV}"
+          echo "CI_EVIDENCE=${temp_root}/windows-evidence" >> "${GITHUB_ENV}"
+
+      - name: Bootstrap checksum-pinned Windows Cangjie SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            python_cmd=python3
+          else
+            python_cmd=python
+          fi
+          manifest_url="https://github.com/HapPub/CangjieSDK-Mirror/releases/download/${CANGJIE_MIRROR_TAG}/manifest.v1.json"
+          PYTHON="${python_cmd}" bash .ci/hap/scripts/ci/bootstrap-cangjie-from-mirror.sh \
+            "${manifest_url}" \
+            windows-x64 \
+            "${CI_TMP}/cangjie-sdk" \
+            "${CI_TMP}/cangjie-env.sh" \
+            "${CI_TMP}/cangjie-sdk-resolution.json"
+          cp "${CI_TMP}/cangjie-sdk-resolution.json" "${CI_EVIDENCE}/cangjie-sdk-resolution.json"
+
+      - name: Activate Cangjie toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_env="${CI_TMP}/cangjie-env.sh"
+          if [ -f "${sdk_env}" ]; then
+            set +u
+            source "${sdk_env}" || true
+            set -u
+          fi
+          if [ -z "${CANGJIE_HOME:-}" ] || ! command -v cjc >/dev/null 2>&1; then
+            sdk_root="$(find "${CI_TMP}/cangjie-sdk" -maxdepth 3 -type d -name cangjie | head -n 1)"
+            if [ -z "${sdk_root}" ]; then
+              echo "Cangjie SDK root was not found under ${CI_TMP}/cangjie-sdk" >&2
+              exit 1
+            fi
+            export CANGJIE_HOME="${sdk_root}"
+            export PATH="${CANGJIE_HOME}/runtime/lib/windows_x86_64_cjnative:${CANGJIE_HOME}/bin:${CANGJIE_HOME}/tools/bin:${CANGJIE_HOME}/tools/lib:${PATH}"
+          fi
+          {
+            printf 'export CANGJIE_HOME=%q\n' "${CANGJIE_HOME}"
+            printf 'export PATH=%q\n' "${CANGJIE_HOME}/runtime/lib/windows_x86_64_cjnative:${CANGJIE_HOME}/bin:${CANGJIE_HOME}/tools/bin:${CANGJIE_HOME}/tools/lib:${PATH}"
+          } > "${CI_TMP}/activate-cangjie.sh"
+          source "${CI_TMP}/activate-cangjie.sh"
+          cjc --version
+          cjpm --version
+          {
+            echo "commit=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF}"
+            echo "runner_os=${RUNNER_OS}"
+            echo "runner_arch=${RUNNER_ARCH}"
+            echo "sdk_tag=${CANGJIE_MIRROR_TAG}"
+            echo "cangjie_home=${CANGJIE_HOME}"
+            cjc --version
+            cjpm --version
+          } > "${CI_EVIDENCE}/provenance.txt"
+
+      - name: Reproduce baseline failure at the parent commit
+        shell: bash
+        run: |
+          set -uo pipefail
+          source "${CI_TMP}/activate-cangjie.sh"
+          baseline="${CI_TMP}/baseline-e2ec327"
+          mkdir -p "${baseline}"
+          git archive e2ec327 | tar -x -C "${baseline}"
+          set +e
+          (cd "${baseline}" && cjpm build -j 1) > "${CI_EVIDENCE}/baseline-build.log" 2>&1
+          baseline_rc=$?
+          set -e
+          echo "baseline_exit=${baseline_rc}" | tee "${CI_EVIDENCE}/baseline-status.txt"
+          if grep -q "STDCALL" "${CI_EVIDENCE}/baseline-build.log"; then
+            echo "baseline_stdcall_error=observed" | tee -a "${CI_EVIDENCE}/baseline-status.txt"
+          else
+            echo "baseline_stdcall_error=not-observed" | tee -a "${CI_EVIDENCE}/baseline-status.txt"
+          fi
+          tail -n 20 "${CI_EVIDENCE}/baseline-build.log"
+
+      - name: Build branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "${CI_TMP}/activate-cangjie.sh"
+          set -o pipefail
+          cjpm build -j 1 2>&1 | tee "${CI_EVIDENCE}/build.log"
+
+      - name: Test branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "${CI_TMP}/activate-cangjie.sh"
+          set -o pipefail
+          cjpm test -j 1 --no-progress --no-color 2>&1 | tee "${CI_EVIDENCE}/test.log"
+
+      - name: Collect diagnostics
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f cjpm.toml ]; then
+            cp cjpm.toml "${CI_EVIDENCE}/cjpm.toml" || true
+          fi
+          ls -la "${CI_EVIDENCE}" || true
+
+      - name: Upload Windows evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: jinguissl-windows-${{ github.sha }}
+          path: ${{ env.CI_EVIDENCE_WIN }}
+          if-no-files-found: error
+          retention-days: 30
